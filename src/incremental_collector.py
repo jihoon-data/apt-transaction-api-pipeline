@@ -19,7 +19,12 @@ API_KEY = os.environ.get("DEAL_API_KEY")
 
 NUM_OF_ROWS = 1000
 MAX_WORKERS = 10
-STOP_EVENT = threading.Event()  # 한도 초과 시 전체 중단 신호
+STOP_EVENT = threading.Event()  # 한도 초과·실패 누적·시간 초과 시 전체 중단 신호
+STOP_REASON = []                # 중단 사유 (첫 사유만 기록)
+START_TIME = time.monotonic()
+MAX_RUNTIME_SEC = 25 * 60       # 수집 단계 전체 시간 상한. 넘으면 중단
+MAX_FAILURES = 20               # 실패가 이만큼 쌓이면 중단 (실패가 1건만 있어도 어차피 적재하지 않으므로)
+SLOW_REQUEST_SEC = 10           # 이보다 오래 걸린 요청은 로그에 남김
 
 # transaction_raw 컬럼 순서 (스키마와 동일)
 COLUMNS = ["lawdCd", "regionName", "aptNm", "dealAmount", "excluUseAr", "floor",
@@ -28,6 +33,17 @@ COLUMNS = ["lawdCd", "regionName", "aptNm", "dealAmount", "excluUseAr", "floor",
 
 class QuotaExceeded(Exception):
     pass
+
+
+class AbortRun(Exception):
+    """중단 신호를 받아 남은 작업을 건너뛸 때 사용 (실패 건수에는 넣지 않음)"""
+
+
+def stop_run(reason):
+    if not STOP_REASON:
+        STOP_REASON.append(reason)
+        print(f"🛑 중단 신호: {reason}")
+    STOP_EVENT.set()
 
 
 def get_recent_deal_ymd_list():
@@ -70,10 +86,7 @@ def create_requests_session():
     return session
 
 
-def request_page(session, lawd_cd, deal_ymd, page_no):
-    if STOP_EVENT.is_set():
-        raise QuotaExceeded("다른 스레드에서 한도 초과 감지 - 중단")
-
+def _request_page_once(session, lawd_cd, deal_ymd, page_no):
     time.sleep(0.3)
     url = (
         "https://apis.data.go.kr/1613000/RTMSDataSvcAptTrade/getRTMSDataSvcAptTrade"
@@ -83,16 +96,48 @@ def request_page(session, lawd_cd, deal_ymd, page_no):
     response = session.get(url, timeout=15)
 
     if response.status_code == 429 or "LIMITED_NUMBER" in response.text:
-        STOP_EVENT.set()
+        stop_run("API 일일 한도 초과")
         raise QuotaExceeded("API 일일 한도 초과")
     if response.status_code != 200:
         raise RuntimeError(f"HTTP {response.status_code} ({lawd_cd}, {deal_ymd})")
 
     root = ET.fromstring(response.content)
     result_code = root.findtext(".//resultCode")
-    if result_code not in (None, "00", "000"):
-        raise RuntimeError(f"API 오류 {result_code}: {root.findtext('.//resultMsg')} ({lawd_cd}, {deal_ymd})")
+    # 이전에는 resultCode가 없는 응답(오류 안내 페이지 등)도 "0건 성공"으로 처리됐다.
+    # 정상 응답은 resultCode가 00 또는 000이므로, 그 외는 모두 오류로 본다.
+    if result_code not in ("00", "000"):
+        raise RuntimeError(
+            f"API 오류 resultCode={result_code} resultMsg={root.findtext('.//resultMsg')} "
+            f"returnReasonCode={root.findtext('.//returnReasonCode')} "
+            f"returnAuthMsg={root.findtext('.//returnAuthMsg')} errMsg={root.findtext('.//errMsg')} "
+            f"({lawd_cd}, {deal_ymd}) 본문 앞부분: {response.text[:200]!r}"
+        )
     return root
+
+
+def request_page(session, lawd_cd, deal_ymd, page_no, attempts=3):
+    """일시적 오류는 요청 단위로 재시도한다. 한도 초과와 중단 신호는 재시도하지 않는다."""
+    last_err = None
+    for attempt in range(1, attempts + 1):
+        if STOP_EVENT.is_set():
+            raise AbortRun(STOP_REASON[0] if STOP_REASON else "중단 신호")
+        if time.monotonic() - START_TIME > MAX_RUNTIME_SEC:
+            stop_run(f"수집 전체 시간 상한({MAX_RUNTIME_SEC // 60}분) 초과")
+            raise AbortRun(STOP_REASON[0])
+        started = time.monotonic()
+        try:
+            root = _request_page_once(session, lawd_cd, deal_ymd, page_no)
+            took = time.monotonic() - started
+            if took > SLOW_REQUEST_SEC:
+                print(f"⚠️ 느린 요청 {took:.0f}초 ({lawd_cd}, {deal_ymd}, 페이지 {page_no})")
+            return root
+        except QuotaExceeded:
+            raise
+        except (RuntimeError, requests.RequestException, ET.ParseError) as e:
+            last_err = e
+            if attempt < attempts:
+                time.sleep(2 * attempt)
+    raise RuntimeError(f"{attempts}회 재시도 실패: {last_err}")
 
 
 def fetch_apt_trade_data(session, lawd_cd, deal_ymd):
@@ -131,6 +176,18 @@ def transform(df, region_map):
     return df[COLUMNS]
 
 
+def check_row_count_drop(client, new_rows, target_ymds, min_ratio=0.9):
+    """대상 연월의 기존 행 수보다 신규 행 수가 크게 적으면 적재하지 않고 중단한다."""
+    ymd_list = ", ".join(target_ymds)
+    sql = (f"SELECT COUNT(*) AS n FROM `{TARGET_TABLE}` "
+           f"WHERE dealYear * 100 + dealMonth IN ({ymd_list})")
+    existing = list(client.query(sql).result())[0].n
+    print(f"대상 연월 기존 {existing:,}행 → 신규 {new_rows:,}행")
+    if existing > 0 and new_rows < existing * min_ratio:
+        raise SystemExit(
+            f"신규 {new_rows:,}행이 기존 {existing:,}행의 {min_ratio:.0%} 미만 - 일부만 수집된 것으로 보고 적재 중단")
+
+
 def setup_credentials():
     if "GCP_SA_KEY" in os.environ:
         key_file = tempfile.NamedTemporaryFile(mode="w", delete=False, suffix=".json")
@@ -165,11 +222,19 @@ def main():
             done += 1
             try:
                 all_data.extend(future.result())
+            except AbortRun:
+                pass
             except Exception as e:
                 failed.append((future_to_task[future], str(e)))
+                if len(failed) >= MAX_FAILURES:
+                    stop_run(f"실패 {len(failed)}건 누적")
             if done % 100 == 0 or done == len(tasks):
-                print(f"진행: [{done}/{len(tasks)}] 누적 {len(all_data):,}행, 실패 {len(failed)}건")
+                elapsed = (time.monotonic() - START_TIME) / 60
+                print(f"진행: [{done}/{len(tasks)}] 누적 {len(all_data):,}행, 실패 {len(failed)}건, 경과 {elapsed:.1f}분")
 
+    if STOP_REASON:
+        print("❌ 실패 샘플:", failed[:5])
+        raise SystemExit(f"수집 중단: {STOP_REASON[0]} - 기존 데이터 보존")
     # 실패가 하나라도 있으면 기존 데이터를 건드리지 않고 종료 → Actions 실패 표시
     if failed:
         print("❌ 실패 샘플:", failed[:5])
@@ -179,6 +244,8 @@ def main():
 
     df = transform(pd.DataFrame(all_data), region_map)
     print(f"regionName 누락: {df['regionName'].isna().sum()}건")
+
+    check_row_count_drop(client, len(df), target_ymds)
 
     # 1) staging 테이블에 먼저 적재 (여기서 실패해도 본 테이블은 안전)
     job = client.load_table_from_dataframe(
@@ -204,4 +271,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    main()

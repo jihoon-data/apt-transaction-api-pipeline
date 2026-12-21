@@ -5,10 +5,14 @@ on:
     - cron: '0 18 * * 0' # UTC 일요일 18시 (한국 시간 매주 월요일 새벽 3시)
   workflow_dispatch: # 수동 실행 버튼
 
+concurrency:
+  group: trade-pipeline
+  cancel-in-progress: false
+
 jobs:
   run-etl:
     runs-on: ubuntu-latest
-    timeout-minutes: 60   # 1시간 넘으면 강제 종료 (6시간 사태 방지)
+    timeout-minutes: 35   # 수집 상한 25분 + 적재 여유. 넘으면 강제 종료
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
@@ -25,4 +29,4 @@ jobs:
         env:
           DEAL_API_KEY: ${{ secrets.DEAL_API_KEY }}
           GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
-        run: python src/incremental_collector.py
+        run: python -u src/incremental_collector.py
